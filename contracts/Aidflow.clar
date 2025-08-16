@@ -465,3 +465,344 @@
         })
     )
 )
+
+(define-constant err-pool-not-found (err u110))
+(define-constant err-funding-period-expired (err u111))
+(define-constant err-funding-goal-not-met (err u112))
+(define-constant err-pool-already-active (err u113))
+(define-constant err-insufficient-pool-funds (err u114))
+(define-constant err-already-contributed (err u115))
+(define-constant err-pool-not-active (err u116))
+
+(define-data-var total-funding-pools uint u0)
+(define-data-var pool-contribution-limit uint u10000000)
+(define-data-var min-funding-goal uint u1000000)
+(define-data-var default-funding-duration uint u1008)
+
+(define-map funding-pools
+    uint
+    {
+        name: (string-ascii 100),
+        description: (string-ascii 200),
+        funding-goal: uint,
+        current-funding: uint,
+        contributor-count: uint,
+        created-at: uint,
+        funding-deadline: uint,
+        pool-status: uint,
+        creator: principal,
+        distribution-per-beneficiary: uint,
+        max-beneficiaries: uint
+    }
+)
+
+(define-map pool-contributors
+    {pool-id: uint, contributor: principal}
+    {
+        contribution-amount: uint,
+        contributed-at: uint,
+        refund-claimed: bool
+    }
+)
+
+(define-map pool-beneficiary-claims
+    {pool-id: uint, beneficiary: principal}
+    {
+        claimed-amount: uint,
+        claimed-at: uint,
+        claim-processed: bool
+    }
+)
+
+(define-map pool-funding-stats
+    uint
+    {
+        total-contributions: uint,
+        successful-funding: bool,
+        distribution-started: bool,
+        total-distributed: uint,
+        remaining-pool-balance: uint,
+        refunds-processed: uint
+    }
+)
+
+(define-map contributor-portfolio
+    principal
+    {
+        total-pools-funded: uint,
+        total-amount-contributed: uint,
+        successful-pool-count: uint,
+        total-refunds-received: uint,
+        last-contribution: uint
+    }
+)
+
+(define-public (create-funding-pool 
+    (name (string-ascii 100)) 
+    (description (string-ascii 200)) 
+    (funding-goal uint) 
+    (funding-duration uint) 
+    (distribution-per-beneficiary uint) 
+    (max-beneficiaries uint))
+    (let
+        ((pool-id (+ (var-get total-funding-pools) u1)))
+        (asserts! (>= funding-goal (var-get min-funding-goal)) err-invalid-amount)
+        (asserts! (> distribution-per-beneficiary u0) err-invalid-amount)
+        (asserts! (> max-beneficiaries u0) err-invalid-amount)
+        (asserts! (> funding-duration u0) err-invalid-amount)
+        (map-set funding-pools
+            pool-id
+            {
+                name: name,
+                description: description,
+                funding-goal: funding-goal,
+                current-funding: u0,
+                contributor-count: u0,
+                created-at: stacks-block-height,
+                funding-deadline: (+ stacks-block-height funding-duration),
+                pool-status: u1,
+                creator: tx-sender,
+                distribution-per-beneficiary: distribution-per-beneficiary,
+                max-beneficiaries: max-beneficiaries
+            }
+        )
+        (map-set pool-funding-stats
+            pool-id
+            {
+                total-contributions: u0,
+                successful-funding: false,
+                distribution-started: false,
+                total-distributed: u0,
+                remaining-pool-balance: u0,
+                refunds-processed: u0
+            }
+        )
+        (var-set total-funding-pools pool-id)
+        (ok pool-id)
+    )
+)
+
+(define-public (contribute-to-pool (pool-id uint) (contribution-amount uint))
+    (let
+        ((pool (unwrap! (map-get? funding-pools pool-id) err-pool-not-found))
+         (existing-contribution (map-get? pool-contributors {pool-id: pool-id, contributor: tx-sender}))
+         (current-portfolio (default-to
+            {
+                total-pools-funded: u0,
+                total-amount-contributed: u0,
+                successful-pool-count: u0,
+                total-refunds-received: u0,
+                last-contribution: u0
+            }
+            (map-get? contributor-portfolio tx-sender))))
+        (asserts! (is-eq (get pool-status pool) u1) err-pool-not-active)
+        (asserts! (<= stacks-block-height (get funding-deadline pool)) err-funding-period-expired)
+        (asserts! (is-none existing-contribution) err-already-contributed)
+        (asserts! (and (> contribution-amount u0) (<= contribution-amount (var-get pool-contribution-limit))) err-invalid-amount)
+        (try! (stx-transfer? contribution-amount tx-sender (as-contract tx-sender)))
+        (map-set pool-contributors
+            {pool-id: pool-id, contributor: tx-sender}
+            {
+                contribution-amount: contribution-amount,
+                contributed-at: stacks-block-height,
+                refund-claimed: false
+            }
+        )
+        (map-set funding-pools
+            pool-id
+            (merge pool 
+                {
+                    current-funding: (+ (get current-funding pool) contribution-amount),
+                    contributor-count: (+ (get contributor-count pool) u1)
+                }
+            )
+        )
+        (map-set contributor-portfolio
+            tx-sender
+            {
+                total-pools-funded: (+ (get total-pools-funded current-portfolio) u1),
+                total-amount-contributed: (+ (get total-amount-contributed current-portfolio) contribution-amount),
+                successful-pool-count: (get successful-pool-count current-portfolio),
+                total-refunds-received: (get total-refunds-received current-portfolio),
+                last-contribution: stacks-block-height
+            }
+        )
+        (try! (check-funding-goal-completion pool-id))
+        (ok true)
+    )
+)
+
+(define-public (claim-from-pool (pool-id uint))
+    (let
+        ((pool (unwrap! (map-get? funding-pools pool-id) err-pool-not-found))
+         (beneficiary-data (unwrap! (map-get? beneficiaries tx-sender) err-not-eligible))
+         (existing-claim (map-get? pool-beneficiary-claims {pool-id: pool-id, beneficiary: tx-sender}))
+         (pool-stats (unwrap! (map-get? pool-funding-stats pool-id) err-pool-not-found)))
+        (asserts! (get successful-funding pool-stats) err-funding-goal-not-met)
+        (asserts! (get distribution-started pool-stats) err-pool-not-active)
+        (asserts! (is-none existing-claim) err-already-claimed)
+        (asserts! (>= (get eligibility-score beneficiary-data) (var-get min-eligibility-score)) err-not-eligible)
+        (try! (as-contract (stx-transfer? (get distribution-per-beneficiary pool) tx-sender tx-sender)))
+        (map-set pool-beneficiary-claims
+            {pool-id: pool-id, beneficiary: tx-sender}
+            {
+                claimed-amount: (get distribution-per-beneficiary pool),
+                claimed-at: stacks-block-height,
+                claim-processed: true
+            }
+        )
+        (map-set pool-funding-stats
+            pool-id
+            (merge pool-stats
+                {
+                    total-distributed: (+ (get total-distributed pool-stats) (get distribution-per-beneficiary pool)),
+                    remaining-pool-balance: (- (get remaining-pool-balance pool-stats) (get distribution-per-beneficiary pool))
+                }
+            )
+        )
+        (ok true)
+    )
+)
+
+(define-public (claim-refund (pool-id uint))
+    (let
+        ((pool (unwrap! (map-get? funding-pools pool-id) err-pool-not-found))
+         (contribution (unwrap! (map-get? pool-contributors {pool-id: pool-id, contributor: tx-sender}) err-not-found))
+         (pool-stats (unwrap! (map-get? pool-funding-stats pool-id) err-pool-not-found))
+         (current-portfolio (unwrap! (map-get? contributor-portfolio tx-sender) err-not-found)))
+        (asserts! (> stacks-block-height (get funding-deadline pool)) err-funding-period-expired)
+        (asserts! (not (get successful-funding pool-stats)) err-funding-goal-not-met)
+        (asserts! (not (get refund-claimed contribution)) err-already-claimed)
+        (try! (as-contract (stx-transfer? (get contribution-amount contribution) tx-sender tx-sender)))
+        (map-set pool-contributors
+            {pool-id: pool-id, contributor: tx-sender}
+            (merge contribution {refund-claimed: true})
+        )
+        (map-set contributor-portfolio
+            tx-sender
+            (merge current-portfolio
+                {
+                    total-refunds-received: (+ (get total-refunds-received current-portfolio) (get contribution-amount contribution))
+                }
+            )
+        )
+        (map-set pool-funding-stats
+            pool-id
+            (merge pool-stats
+                {
+                    refunds-processed: (+ (get refunds-processed pool-stats) u1)
+                }
+            )
+        )
+        (ok true)
+    )
+)
+
+(define-public (activate-pool-distribution (pool-id uint))
+    (let
+        ((pool (unwrap! (map-get? funding-pools pool-id) err-pool-not-found))
+         (pool-stats (unwrap! (map-get? pool-funding-stats pool-id) err-pool-not-found)))
+        (asserts! (is-eq tx-sender (get creator pool)) err-owner-only)
+        (asserts! (get successful-funding pool-stats) err-funding-goal-not-met)
+        (asserts! (not (get distribution-started pool-stats)) err-pool-already-active)
+        (map-set pool-funding-stats
+            pool-id
+            (merge pool-stats
+                {
+                    distribution-started: true,
+                    remaining-pool-balance: (get current-funding pool)
+                }
+            )
+        )
+        (ok true)
+    )
+)
+
+(define-private (check-funding-goal-completion (pool-id uint))
+    (let
+        ((pool (unwrap! (map-get? funding-pools pool-id) err-pool-not-found))
+         (pool-stats (unwrap! (map-get? pool-funding-stats pool-id) err-pool-not-found)))
+        (if (>= (get current-funding pool) (get funding-goal pool))
+            (begin
+                (map-set pool-funding-stats
+                    pool-id
+                    (merge pool-stats {successful-funding: true})
+                )
+                (map-set funding-pools
+                    pool-id
+                    (merge pool {pool-status: u2})
+                )
+                (ok true)
+            )
+            (ok false)
+        )
+    )
+)
+
+(define-private (update-contributor-success-count (contributor principal))
+    (let
+        ((current-portfolio (unwrap! (map-get? contributor-portfolio contributor) err-not-found)))
+        (map-set contributor-portfolio
+            contributor
+            (merge current-portfolio
+                {
+                    successful-pool-count: (+ (get successful-pool-count current-portfolio) u1)
+                }
+            )
+        )
+        (ok true)
+    )
+)
+
+(define-read-only (get-funding-pool (pool-id uint))
+    (ok (map-get? funding-pools pool-id))
+)
+
+(define-read-only (get-pool-contribution (pool-id uint) (contributor principal))
+    (ok (map-get? pool-contributors {pool-id: pool-id, contributor: contributor}))
+)
+
+(define-read-only (get-pool-claim (pool-id uint) (beneficiary principal))
+    (ok (map-get? pool-beneficiary-claims {pool-id: pool-id, beneficiary: beneficiary}))
+)
+
+(define-read-only (get-pool-stats (pool-id uint))
+    (ok (map-get? pool-funding-stats pool-id))
+)
+
+(define-read-only (get-contributor-portfolio (contributor principal))
+    (ok (map-get? contributor-portfolio contributor))
+)
+
+(define-read-only (calculate-pool-success-rate (pool-id uint))
+    (let
+        ((pool (map-get? funding-pools pool-id))
+         (pool-stats (map-get? pool-funding-stats pool-id)))
+        (ok {
+            pool-exists: (is-some pool),
+            funding-successful: (if (is-some pool-stats) 
+                                  (get successful-funding (unwrap-panic pool-stats)) 
+                                  false),
+            completion-percentage: (if (and (is-some pool) (is-some pool-stats))
+                                     (let ((pool-data (unwrap-panic pool)))
+                                       (/ (* (get current-funding pool-data) u100) (get funding-goal pool-data)))
+                                     u0)
+        })
+    )
+)
+
+(define-read-only (get-pool-funding-summary (pool-id uint))
+    (let
+        ((pool (map-get? funding-pools pool-id))
+         (pool-stats (map-get? pool-funding-stats pool-id)))
+        (ok {
+            pool-data: pool,
+            funding-stats: pool-stats,
+            is-active: (if (is-some pool) 
+                        (is-eq (get pool-status (unwrap-panic pool)) u1) 
+                        false)
+        })
+    )
+)
+
+
